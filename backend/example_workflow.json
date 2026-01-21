@@ -1,0 +1,49 @@
+{
+    "name": "Diamond DAG Workflow",
+    "tasks": [
+        {
+            "id": "task-A",
+            "name": "Start Task A",
+            "dependencies": [],
+            "maxRetries": 3,
+            "timeout": 5000
+        },
+        {
+            "id": "task-B",
+            "name": "Process B",
+            "dependencies": [
+                "task-A"
+            ],
+            "maxRetries": 3,
+            "timeout": 5000
+        },
+        {
+            "id": "task-C",
+            "name": "Process C",
+            "dependencies": [
+                "task-A"
+            ],
+            "maxRetries": 3,
+            "timeout": 5000
+        },
+        {
+            "id": "task-D",
+            "name": "Aggregation D",
+            "dependencies": [
+                "task-B",
+                "task-C"
+            ],
+            "maxRetries": 3,
+            "timeout": 5000
+        },
+        {
+            "id": "task-E",
+            "name": "Finalize E",
+            "dependencies": [
+                "task-D"
+            ],
+            "maxRetries": 3,
+            "timeout": 5000
+        }
+    ]
+}
