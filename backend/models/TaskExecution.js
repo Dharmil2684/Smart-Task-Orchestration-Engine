@@ -1,3 +1,4 @@
+// File: backend/models/TaskExecution.js
 const mongoose = require('mongoose');
 
 const TaskExecutionSchema = new mongoose.Schema({
@@ -12,7 +13,8 @@ const TaskExecutionSchema = new mongoose.Schema({
     startTime: { type: Date },
     endTime: { type: Date },
     logs: [{ type: String }], // Simple log lines
-    nextRetryAt: { type: Date }, // For backoff
+    retryAt: { type: Date }, // For backoff (replacing nextRetryAt)
+    lastError: { type: String },
 });
 
 // Compound index for quick lookup

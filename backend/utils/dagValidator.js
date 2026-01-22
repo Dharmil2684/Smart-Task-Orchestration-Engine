@@ -1,28 +1,45 @@
+// File: backend/utils/dagValidator.js
 /**
- * Validates if the given tasks form a valid Directed Acyclic Graph (DAG).
+ * Validates whether the given tasks form a valid Directed Acyclic Graph (DAG).
  * @param {Array} tasks - Array of task definitions { id, dependencies: [] }
  * @returns {Object} result - { valid: boolean, error: string | null }
  */
 function validateDAG(tasks) {
-    const taskIds = new Set(tasks.map((t) => t.id));
+    if (!Array.isArray(tasks) || tasks.length === 0) {
+        return { valid: false, error: 'Workflow must contain at least one task.' };
+    }
+
+    const taskIds = new Set();
     const adjList = new Map();
 
-    // Initialize adjacency list and check for unknown dependencies
+    // Detect duplicate task IDs
     for (const task of tasks) {
-        if (!adjList.has(task.id)) {
-            adjList.set(task.id, []);
+        if (taskIds.has(task.id)) {
+            return { valid: false, error: `Duplicate task id '${task.id}' detected.` };
         }
-        for (const depId of task.dependencies) {
+        taskIds.add(task.id);
+        adjList.set(task.id, []);
+    }
+
+    // Build adjacency list and validate dependencies
+    for (const task of tasks) {
+        const dependencies = task.dependencies || [];
+
+        for (const depId of dependencies) {
+            // Self-dependency check
+            if (depId === task.id) {
+                return { valid: false, error: `Task '${task.id}' cannot depend on itself.` };
+            }
+
+            // Unknown dependency check
             if (!taskIds.has(depId)) {
-                return { valid: false, error: `Task '${task.id}' depends on unknown task '${depId}'.` };
+                return {
+                    valid: false,
+                    error: `Task '${task.id}' depends on unknown task '${depId}'.`
+                };
             }
-            // Edge: depId -> task.id (dependency must finish before task can start)
-            // Cycle detection checks if there is a path from A to A.
-            // We will model graph as Dependency -> Dependent.
-            // If A depends on B, edge is B -> A.
-            if (!adjList.has(depId)) {
-                adjList.set(depId, []);
-            }
+
+            // Edge: dependency -> dependent
             adjList.get(depId).push(task.id);
         }
     }
@@ -35,12 +52,11 @@ function validateDAG(tasks) {
         visited.add(nodeId);
         recursionStack.add(nodeId);
 
-        const neighbors = adjList.get(nodeId) || [];
-        for (const neighbor of neighbors) {
+        for (const neighbor of adjList.get(nodeId)) {
             if (!visited.has(neighbor)) {
                 if (hasCycle(neighbor)) return true;
             } else if (recursionStack.has(neighbor)) {
-                return true; // Cycle detected
+                return true;
             }
         }
 

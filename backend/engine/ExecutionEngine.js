@@ -1,276 +1,276 @@
+// File: backend/engine/ExecutionEngine.js
 const Workflow = require('../models/Workflow');
 const TaskExecution = require('../models/TaskExecution');
+const { MAX_CONCURRENT_TASKS, RETRY_BASE_DELAY_MS } = require('../config');
+
+const ALLOWED_TRANSITIONS = {
+    PENDING: ['READY'],
+    READY: ['RUNNING'],
+    RUNNING: ['COMPLETED', 'FAILED'],
+    FAILED: ['RETRYING'],
+    RETRYING: ['READY'],
+    COMPLETED: []
+};
 
 class ExecutionEngine {
     constructor(io) {
         this.io = io;
-        this.maxConcurrentTasks = 5;
+        this.maxConcurrentTasks = MAX_CONCURRENT_TASKS;
         this.activeTaskCount = 0;
-        this.queue = []; // Array of { workflowId, taskExecId }
-        this.running = new Set(); // Set of taskExecIds currently running
-
-        // Bind methods
-        this.processQueue = this.processQueue.bind(this);
-        this.executeTask = this.executeTask.bind(this);
+        this.queue = [];
+        this.running = new Set();
+        this.processing = false; // re-entrancy guard
     }
 
-    /**
-     * Starts a new workflow execution.
-     */
+    /* ---------------- WORKFLOW START ---------------- */
+
     async startWorkflow(workflowId) {
-        try {
-            const workflow = await Workflow.findById(workflowId);
-            if (!workflow) throw new Error('Workflow not found');
+        const workflow = await Workflow.findById(workflowId);
+        if (!workflow) throw new Error('Workflow not found');
 
-            // Reset TaskExecutions or create new ones? 
-            // Assumption: simple model, clear previous executions for this workflow
-            await TaskExecution.deleteMany({ workflowId });
+        await TaskExecution.deleteMany({ workflowId });
 
-            const initialExecutions = workflow.tasks.map(task => ({
-                workflowId: workflow._id,
-                taskId: task.id,
-                state: 'PENDING',
-                attempts: 0,
-                logs: [`[${new Date().toISOString()}] Created`]
-            }));
+        const executions = workflow.tasks.map(t => ({
+            workflowId,
+            taskId: t.id,
+            state: 'PENDING',
+            attempts: 0,
+            logs: [`[${new Date().toISOString()}] Created`]
+        }));
 
-            await TaskExecution.insertMany(initialExecutions);
+        await TaskExecution.insertMany(executions);
 
-            workflow.status = 'RUNNING';
-            workflow.updatedAt = new Date();
-            await workflow.save();
+        workflow.status = 'RUNNING';
+        workflow.startedAt = new Date();
+        workflow.updatedAt = new Date();
+        await workflow.save();
 
-            this.io.emit('workflow_update', { workflowId: workflow._id, status: 'RUNNING' });
+        this.io.emit('workflow_started', { workflowId });
+        this.io.emit('workflow_update', { workflowId, status: 'RUNNING' });
 
-            await this.evaluateWorkflow(workflowId);
-        } catch (err) {
-            console.error(`Error starting workflow ${workflowId}:`, err);
-        }
+        await this.evaluateWorkflow(workflowId);
     }
 
-    /**
-     * Retries failed tasks in a workflow.
-     */
+    /* ---------------- MANUAL RETRY ---------------- */
+
     async retryWorkflow(workflowId) {
-        try {
-            const workflow = await Workflow.findById(workflowId);
-            if (!workflow) return;
-
-            const failedTasks = await TaskExecution.find({ workflowId, state: 'FAILED' });
-
-            const updates = failedTasks.map(t => {
-                // Reset state
-                return TaskExecution.findByIdAndUpdate(t._id, {
-                    $set: { state: 'PENDING', nextRetryAt: null }, // Reset to PENDING so evaluate checks deps again (or READY if we assume deps are fine, but safer to PENDING)
-                    $push: { logs: `[${new Date().toISOString()}] Manual Retry triggered` }
-                });
-            });
-
-            await Promise.all(updates);
-
-            // Reset workflow status if it was FAILED
-            if (workflow.status === 'FAILED') {
-                workflow.status = 'RUNNING';
-                workflow.updatedAt = new Date();
-                await workflow.save();
-                this.io.emit('workflow_update', { workflowId: workflow._id, status: 'RUNNING' });
-            }
-
-            await this.evaluateWorkflow(workflowId);
-        } catch (err) {
-            console.error(`Error retrying workflow ${workflowId}:`, err);
-        }
-    }
-
-    /**
-     * Main logic to find runnable tasks.
-     */
-    async evaluateWorkflow(workflowId) {
-        // 1. Get definition and current states
         const workflow = await Workflow.findById(workflowId);
         if (!workflow) return;
 
-        const executions = await TaskExecution.find({ workflowId });
-        const execMap = new Map(executions.map(e => [e.taskId, e]));
-        const taskDefs = new Map(workflow.tasks.map(t => [t.id, t]));
+        const failedTasks = await TaskExecution.find({ workflowId, state: 'FAILED' });
 
-        let workflowChanged = false;
+        for (const task of failedTasks) {
+            await TaskExecution.findByIdAndUpdate(task._id, {
+                $set: { state: 'READY', retryAt: null },
+                $push: { logs: `[${new Date().toISOString()}] Manual retry triggered` }
+            });
+            this.addToQueue(task._id.toString());
+        }
 
-        // 2. Check PENDING tasks
-        for (const [taskId, exec] of execMap) {
-            if (exec.state === 'PENDING') {
+        workflow.status = 'RUNNING';
+        workflow.updatedAt = new Date();
+        await workflow.save();
+
+        this.io.emit('workflow_update', { workflowId, status: 'RUNNING' });
+        await this.processQueue();
+    }
+
+    /* ---------------- CORE DAG EVALUATION ---------------- */
+
+    async evaluateWorkflow(workflowId) {
+        const workflow = await Workflow.findById(workflowId);
+        if (!workflow || workflow.status === 'FAILED') return;
+
+        try {
+            const executions = await TaskExecution.find({ workflowId });
+            const execMap = new Map(executions.map(e => [e.taskId, e]));
+            const taskDefs = new Map(workflow.tasks.map(t => [t.id, t]));
+
+            for (const [taskId, exec] of execMap) {
+                if (exec.state !== 'PENDING') continue;
+
                 const def = taskDefs.get(taskId);
-                if (!def) continue;
-
-                // Check dependencies
                 const deps = def.dependencies || [];
-                const allDepsSuccess = deps.every(depId => {
-                    const depExec = execMap.get(depId);
-                    return depExec && depExec.state === 'COMPLETED';
+
+                const ready = deps.every(d => {
+                    const depExec = execMap.get(d);
+                    if (!depExec) throw new Error(`Missing dependency ${d}`);
+                    return depExec.state === 'COMPLETED';
                 });
 
-                if (allDepsSuccess) {
+                if (ready) {
                     await this.transitionTask(exec, 'READY');
-                    workflowChanged = true;
+                    this.addToQueue(exec._id.toString());
                 }
             }
-        }
 
-        // 3. Queue READY tasks
-        // We fetch updated executions to get FRESH 'READY' ones
-        if (workflowChanged) {
-            // Re-fetch or just use local updated state if we are careful. 
-            // For simplicity, we just look at our in-memory `execMap` but it might be stale if transitionTask saved to DB.
-            // `transitionTask` updates DB and emits. 
-            // Let's rely on `transitionTask` calling `processQueue` if needed, 
-            // BUT `evaluateWorkflow` is responsible for finding them.
-            // Actually, `transitionTask` to READY should push to queue?
-            // Let's do it here explicitly for any READY task not in queue/running.
+            await this.finalizeWorkflow(workflowId);
 
-            // Find all READY tasks in DB (source of truth)
-            const readyTasks = await TaskExecution.find({ workflowId, state: 'READY' });
-            for (const t of readyTasks) {
-                this.addToQueue(t);
-            }
-        }
-
-        // 4. Check Workflow Completion
-        // Refetch all to be sure
-        const currentExecs = await TaskExecution.find({ workflowId });
-        const allCompleted = currentExecs.every(e => e.state === 'COMPLETED');
-        const hasFailed = currentExecs.some(e => e.state === 'FAILED');
-
-        // Only update if final state changed
-        if (allCompleted && workflow.status !== 'COMPLETED') {
-            workflow.status = 'COMPLETED';
-            workflow.updatedAt = new Date();
-            await workflow.save();
-            this.io.emit('workflow_update', { workflowId, status: 'COMPLETED' });
-        } else if (hasFailed && workflow.status !== 'FAILED') {
-            // We only mark FAILED if *all* other tasks are settled? 
-            // Or immediate fail? Prompt says "Support partial retry".
-            // If we mark FAILED, we can still have tasks running.
-            // Let's mark FAILED but let others finish.
+        } catch (err) {
             workflow.status = 'FAILED';
             workflow.updatedAt = new Date();
             await workflow.save();
-            this.io.emit('workflow_update', { workflowId, status: 'FAILED' });
+            this.io.emit('workflow_failed', { workflowId, reason: err.message });
         }
 
-        this.processQueue();
+        await this.processQueue();
     }
 
-    addToQueue(taskExec) {
-        // Check if already in queue or running
-        const alreadyQueued = this.queue.find(i => i._id.toString() === taskExec._id.toString());
-        const alreadyRunning = this.running.has(taskExec._id.toString());
+    /* ---------------- WORKFLOW FINALIZATION ---------------- */
 
-        if (!alreadyQueued && !alreadyRunning) {
-            this.queue.push(taskExec);
-            console.log(`Queued task ${taskExec.taskId}`);
+    async finalizeWorkflow(workflowId) {
+        const workflow = await Workflow.findById(workflowId);
+        const execs = await TaskExecution.find({ workflowId });
+
+        const allCompleted = execs.every(e => e.state === 'COMPLETED');
+        const hasFailed = execs.some(e => e.state === 'FAILED');
+
+        if (allCompleted) {
+            workflow.status = 'COMPLETED';
+            workflow.completedAt = new Date();
+            workflow.updatedAt = new Date();
+            await workflow.save();
+            this.io.emit('workflow_completed', { workflowId });
+            return;
+        }
+
+        if (hasFailed && workflow.failurePolicy !== 'CONTINUE_ON_FAILURE') {
+            workflow.status = 'FAILED';
+            workflow.completedAt = new Date();
+            workflow.updatedAt = new Date();
+            await workflow.save();
+            this.io.emit('workflow_failed', { workflowId });
         }
     }
 
-    processQueue() {
-        if (this.queue.length === 0) return;
+    /* ---------------- QUEUE MANAGEMENT ---------------- */
 
-        while (this.activeTaskCount < this.maxConcurrentTasks && this.queue.length > 0) {
-            const taskExec = this.queue.shift();
-            this.executeTask(taskExec);
+    addToQueue(taskExecId) {
+        if (!this.queue.includes(taskExecId) && !this.running.has(taskExecId)) {
+            this.queue.push(taskExecId);
         }
     }
+
+    async processQueue() {
+        if (this.processing) return;
+        this.processing = true;
+
+        try {
+            while (
+                this.activeTaskCount < this.maxConcurrentTasks &&
+                this.queue.length > 0
+            ) {
+                const taskExecId = this.queue.shift();
+                const taskExec = await TaskExecution.findById(taskExecId);
+                if (taskExec?.state === 'READY') {
+                    await this.executeTask(taskExec);
+                }
+            }
+        } finally {
+            this.processing = false;
+        }
+    }
+
+    /* ---------------- TASK EXECUTION ---------------- */
 
     async executeTask(taskExec) {
+        const workflow = await Workflow.findById(taskExec.workflowId);
+        if (workflow.status === 'FAILED') return;
+
         this.activeTaskCount++;
         this.running.add(taskExec._id.toString());
 
-        await this.transitionTask(taskExec, 'RUNNING');
+        const transitioned = await this.transitionTask(taskExec, 'RUNNING');
+        if (!transitioned) return;
 
-        // Simulate Execution Time (1s to 5s)
         const duration = Math.floor(Math.random() * 4000) + 1000;
-
-        // Simulate Outcome (80% success)
         const success = Math.random() > 0.2;
 
         setTimeout(async () => {
             this.activeTaskCount--;
             this.running.delete(taskExec._id.toString());
 
-            try {
-                if (success) {
-                    await this.transitionTask(taskExec, 'COMPLETED');
-                    // Trigger downstream
-                    await this.evaluateWorkflow(taskExec.workflowId);
-                } else {
-                    // FAILED
-                    await this.handleTaskFailure(taskExec);
-                }
-            } catch (e) {
-                console.error("Error in task completion", e);
+            if (success) {
+                await this.transitionTask(taskExec, 'COMPLETED');
+                await this.evaluateWorkflow(taskExec.workflowId);
+            } else {
+                await this.handleTaskFailure(taskExec);
             }
 
-            this.processQueue(); // Pickup next
+            await this.processQueue();
         }, duration);
     }
 
-    async handleTaskFailure(taskExec) {
-        // Reload to get definition for maxRetries
+    /* ---------------- FAILURE & RETRY ---------------- */
+
+    async handleTaskFailure(taskExec, error = 'Simulated failure') {
         const workflow = await Workflow.findById(taskExec.workflowId);
         const taskDef = workflow.tasks.find(t => t.id === taskExec.taskId);
         const max = taskDef.maxRetries || 3;
 
         if (taskExec.attempts < max) {
-            // RETRY
             const attempt = taskExec.attempts + 1;
-            const backoff = 1000 * Math.pow(2, attempt); // 2s, 4s, 8s...
+            const backoff = RETRY_BASE_DELAY_MS * Math.pow(2, attempt);
 
-            await this.transitionTask(taskExec, 'RETRYING', { nextRetryAt: new Date(Date.now() + backoff) });
+            await this.transitionTask(taskExec, 'RETRYING', {
+                attempts: attempt,
+                lastError: error,
+                retryAt: new Date(Date.now() + backoff)
+            });
 
-            // Schedule the retry
             setTimeout(async () => {
-                // Transition back to READY
-                // Re-fetch to ensure we are still in RETRYING state
-                const current = await TaskExecution.findById(taskExec._id);
-                if (current && current.state === 'RETRYING') {
-                    await this.transitionTask(current, 'READY', { nextRetryAt: null });
-                    this.addToQueue(current);
-                    this.processQueue();
+                const fresh = await TaskExecution.findById(taskExec._id);
+                if (fresh?.state === 'RETRYING') {
+                    await this.transitionTask(fresh, 'READY', { retryAt: null });
+                    this.addToQueue(fresh._id.toString());
+                    await this.processQueue();
                 }
             }, backoff);
-
         } else {
-            // FINAL FAIL
-            await this.transitionTask(taskExec, 'FAILED');
+            await this.transitionTask(taskExec, 'FAILED', {
+                attempts: taskExec.attempts + 1,
+                lastError: error
+            });
             await this.evaluateWorkflow(taskExec.workflowId);
         }
     }
 
-    async transitionTask(taskExec, newState, extraFields = {}) {
+    /* ---------------- STATE MACHINE ---------------- */
+
+    async transitionTask(taskExec, newState, extra = {}) {
         const oldState = taskExec.state;
-        taskExec.state = newState;
-        if (newState === 'RUNNING') {
-            taskExec.startTime = new Date();
-            taskExec.attempts += 1;
-        }
-        if (newState === 'COMPLETED' || newState === 'FAILED') {
-            taskExec.endTime = new Date();
+
+        if (!ALLOWED_TRANSITIONS[oldState]?.includes(newState)) {
+            return false;
         }
 
-        Object.assign(taskExec, extraFields);
+        const update = {
+            $set: { state: newState, ...extra },
+            $push: {
+                logs: `[${new Date().toISOString()}] ${oldState} → ${newState}`
+            }
+        };
 
-        const logMsg = `[${new Date().toISOString()}] State change: ${oldState} -> ${newState}`;
-        taskExec.logs.push(logMsg);
+        if (newState === 'RUNNING') update.$set.startTime = new Date();
+        if (['COMPLETED', 'FAILED'].includes(newState)) update.$set.endTime = new Date();
 
-        await taskExec.save();
+        const updated = await TaskExecution.findOneAndUpdate(
+            { _id: taskExec._id, state: oldState },
+            update,
+            { new: true }
+        );
 
-        console.log(`Task ${taskExec.taskId} (${taskExec.workflowId}) -> ${newState}`);
+        if (!updated) return false;
+
+        Object.assign(taskExec, updated.toObject());
 
         this.io.emit('task_update', {
             workflowId: taskExec.workflowId,
             taskId: taskExec.taskId,
-            state: newState,
-            logs: taskExec.logs
+            state: newState
         });
+
+        return true;
     }
 }
 
