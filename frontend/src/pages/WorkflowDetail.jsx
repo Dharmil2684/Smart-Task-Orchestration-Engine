@@ -132,33 +132,29 @@ export default function WorkflowDetail() {
     };
 
     useEffect(() => {
+        // Socket connection managed globally in App.jsx
         fetchDetail();
 
-        socket.on('task_update', (data) => {
-            if (data.workflowId === id) {
-                fetchDetail();
-            }
-        });
+        const handleTaskUpdate = (data) => {
+            if (data.workflowId === id) fetchDetail();
+        };
 
-        socket.on('workflow_update', (data) => {
+        const handleWorkflowUpdate = (data) => {
             if (data.workflowId === id) fetchDetail();
-        });
-        socket.on('workflow_started', (data) => {
-            if (data.workflowId === id) fetchDetail();
-        });
-        socket.on('workflow_completed', (data) => {
-            if (data.workflowId === id) fetchDetail();
-        });
-        socket.on('workflow_failed', (data) => {
-            if (data.workflowId === id) fetchDetail();
-        });
+        };
+
+        socket.on('task_update', handleTaskUpdate);
+        socket.on('workflow_update', handleWorkflowUpdate);
+        socket.on('workflow_started', handleWorkflowUpdate);
+        socket.on('workflow_completed', handleWorkflowUpdate);
+        socket.on('workflow_failed', handleWorkflowUpdate);
 
         return () => {
-            socket.off('task_update');
-            socket.off('workflow_update');
-            socket.off('workflow_started');
-            socket.off('workflow_completed');
-            socket.off('workflow_failed');
+            socket.off('task_update', handleTaskUpdate);
+            socket.off('workflow_update', handleWorkflowUpdate);
+            socket.off('workflow_started', handleWorkflowUpdate);
+            socket.off('workflow_completed', handleWorkflowUpdate);
+            socket.off('workflow_failed', handleWorkflowUpdate);
         };
     }, [id]);
 

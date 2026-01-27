@@ -12,8 +12,8 @@ const TaskExecutionSchema = new mongoose.Schema({
     attempts: { type: Number, default: 0 },
     startTime: { type: Date },
     endTime: { type: Date },
-    logs: [{ type: String }], // Simple log lines
-    retryAt: { type: Date }, // For backoff (replacing nextRetryAt)
+    logs: [{ type: String }],
+    retryAt: { type: Date },
     lastError: { type: String },
 });
 

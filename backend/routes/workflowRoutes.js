@@ -117,5 +117,27 @@ module.exports = (engine) => {
         }
     });
 
+    /* ---------------- DELETE WORKFLOW ---------------- */
+
+    router.delete('/:id', async (req, res) => {
+        try {
+            const workflow = await Workflow.findById(req.params.id);
+            if (!workflow) return res.status(404).json({ error: 'Workflow not found' });
+
+            // Cascade delete executions
+            await TaskExecution.deleteMany({ workflowId: workflow._id });
+
+            // Delete workflow
+            await Workflow.findByIdAndDelete(req.params.id);
+
+            // Emit event for real-time dashboard update (cleanup)
+            engine.io.emit('workflow_deleted', { workflowId: req.params.id });
+
+            res.json({ message: 'Workflow deleted successfully' });
+        } catch (err) {
+            res.status(500).json({ error: err.message });
+        }
+    });
+
     return router;
 };
